@@ -47,6 +47,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		FrsNeedPreemption: preemptionCtx.frsNeedPreemption,
 		Requests:          preemptionCtx.workloadUsage.Quota.Assigned,
 		WorkloadOrdering:  preemptor.workloadOrdering,
+		EvictedOnly:       preemptionCtx.evictedOnly,
 	}
 	candidatesGenerator := classical.NewCandidateIterator(
 		ctx,
@@ -116,6 +117,9 @@ func iterateOverCandidates(
 	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
 	iterator.Reset()
 	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
+		if preemptionCtx.evictedOnly && !workload.IsEvicted(candidateWl.Obj) {
+			continue
+		}
 		candidate := &Target{
 			WorkloadInfo: candidateWl,
 			Reason:       reason,

@@ -18,6 +18,7 @@ package classical
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -144,7 +145,11 @@ func newBucket(cc classifiedClusterQueue, sortedWorkloads []*workload.Info) *buc
 // workload, i.e. every workload classifies as Never.
 func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedClusterQueue) bool {
 	for _, cc := range classes {
-		for _, cachedWl := range cc.sortedWorkloads {
+		workloads := cc.sortedWorkloads
+		if ctx.EvictedOnly {
+			workloads = workloads[:cc.evictedCount]
+		}
+		for _, cachedWl := range workloads {
 			wl, ok := cc.cq.Workloads[workload.Key(cachedWl.Obj)]
 			if !ok {
 				continue
@@ -155,6 +160,15 @@ func noRealCandidate(ctx *HierarchicalPreemptionCtx, classes []classifiedCluster
 		}
 	}
 	return true
+}
+
+func hasEvictedWorkloads(cq *schdcache.ClusterQueueSnapshot) bool {
+	for _, wl := range cq.Workloads {
+		if workload.IsEvicted(wl.Obj) {
+			return true
+		}
+	}
+	return false
 }
 
 func newCacheCandidateIterator(
@@ -175,11 +189,22 @@ func newCacheCandidateIterator(
 
 	sameQueueClasses := collectSameQueueCQ(hierarchicalReclaimCtx)
 	hierarchyClasses, priorityClasses := collectHierarchicalReclaimCQs(hierarchicalReclaimCtx)
+	if hierarchicalReclaimCtx.EvictedOnly {
+		withoutEvicted := func(cc classifiedClusterQueue) bool {
+			return !hasEvictedWorkloads(cc.cq)
+		}
+		sameQueueClasses = slices.DeleteFunc(sameQueueClasses, withoutEvicted)
+		hierarchyClasses = slices.DeleteFunc(hierarchyClasses, withoutEvicted)
+		priorityClasses = slices.DeleteFunc(priorityClasses, withoutEvicted)
+	}
 	attachSortedWorkloads(ctx, cache, cmp, sameQueueClasses, hierarchyClasses, priorityClasses)
 
 	evictedHierarchy, nonEvictedHierarchy := buildBuckets(hierarchyClasses)
 	evictedPriority, nonEvictedPriority := buildBuckets(priorityClasses)
 	evictedSameQueue, nonEvictedSameQueue := buildBuckets(sameQueueClasses)
+	if hierarchicalReclaimCtx.EvictedOnly {
+		nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue = nil, nil, nil
+	}
 
 	noHierarchyCandidate := noRealCandidate(hierarchicalReclaimCtx, hierarchyClasses)
 

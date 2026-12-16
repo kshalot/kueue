@@ -532,6 +532,74 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 	}
 }
 
+func TestSimulateResidualTASPodReleaseFlavorFilterAndCache(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("flavor-a").TopologyName("topology").NodeLabel("pool", "a").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("flavor-b").TopologyName("topology").NodeLabel("pool", "b").Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-a").Label(corev1.LabelHostname, "node-a").Label("pool", "a").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-b").Label(corev1.LabelHostname, "node-b").Label("pool", "b").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj())
+	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").ResourceGroup(
+		*utiltestingapi.MakeFlavorQuotas("flavor-a").Resource(corev1.ResourceCPU, "4").Obj(),
+		*utiltestingapi.MakeFlavorQuotas("flavor-b").Resource(corev1.ResourceCPU, "4").Obj()).Obj()); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	pod := testingpod.MakePod("bound-a", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").
+		Annotation(kueue.WorkloadAnnotation, "released").Obj()
+	pod.DeletionTimestamp = new(metav1.Now())
+	cache.TASCache().UpdateTASPodUsage(pod, log)
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "ns").Obj())
+	wl.ClusterQueue = "cq"
+
+	flavorA := snapshot.ClusterQueue("cq").TASFlavors["flavor-a"]
+	flavorA.storeMatchingLeaves(podSetMatchKey{WorkloadUID: "incoming", PodSetName: "main"}, nil, nil, nil, nil)
+	beforeA, err := flavorA.SerializeFreeCapacityPerDomain()
+	if err != nil {
+		t.Fatalf("serializing flavor-a capacity: %v", err)
+	}
+
+	// Filtering to flavor-b skips residual pods that only exist on flavor-a's nodes.
+	restoreB, foundB, _ := snapshot.SimulateResidualTASPodRelease(ctx, log, wl, "flavor-b")
+	if foundB {
+		t.Fatalf("SimulateResidualTASPodRelease(flavor-b) found=true, want false")
+	}
+	restoreB()
+
+	// Filtering to flavor-a simulates the release and preserves matchingLeavesCache
+	// when neither ShallowSimulator nor DRAChecker is active.
+	restoreA, foundA, onlyDevices := snapshot.SimulateResidualTASPodRelease(ctx, log, wl, "flavor-a")
+	if !foundA || onlyDevices {
+		t.Fatalf("SimulateResidualTASPodRelease(flavor-a) found=%t onlyDevices=%t, want true, false", foundA, onlyDevices)
+	}
+	if got := len(flavorA.matchingLeavesCache); got != 1 {
+		t.Errorf("matchingLeavesCache entries after release = %d, want 1", got)
+	}
+	duringA, err := flavorA.SerializeFreeCapacityPerDomain()
+	if err != nil {
+		t.Fatalf("serializing flavor-a capacity during release: %v", err)
+	}
+	if duringA == beforeA {
+		t.Fatalf("expected flavor-a capacity to increase during simulated release: %s", duringA)
+	}
+	restoreA()
+	if got := len(flavorA.matchingLeavesCache); got != 1 {
+		t.Errorf("matchingLeavesCache entries after restore = %d, want 1", got)
+	}
+	afterA, err := flavorA.SerializeFreeCapacityPerDomain()
+	if err != nil || afterA != beforeA {
+		t.Fatalf("capacity not restored: before=%s after=%s err=%v", beforeA, afterA, err)
+	}
+}
+
 func TestUnreservedTASPodUsage(t *testing.T) {
 	cache := &nonTasUsageCache{}
 	log := logr.Discard()

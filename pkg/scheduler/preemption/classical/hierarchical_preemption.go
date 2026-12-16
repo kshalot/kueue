@@ -66,6 +66,7 @@ type HierarchicalPreemptionCtx struct {
 	FrsNeedPreemption sets.Set[resources.FlavorResource]
 	Requests          resources.FlavorResourceQuantities
 	WorkloadOrdering  workload.Ordering
+	EvictedOnly       bool
 }
 
 func IsBorrowingWithinCohortForbidden(cq *schdcache.ClusterQueueSnapshot) (bool, *int32) {
@@ -79,6 +80,9 @@ func IsBorrowingWithinCohortForbidden(cq *schdcache.ClusterQueueSnapshot) (bool,
 // classifyPreemptionVariant evaluates, based on config and priorities, the
 // preemption type for a given candidate
 func classifyPreemptionVariant(ctx *HierarchicalPreemptionCtx, wl *workload.Info, haveHierarchicalAdvantage bool) preemptionVariant {
+	if ctx.EvictedOnly && !workload.IsEvicted(wl.Obj) {
+		return Never
+	}
 	if !WorkloadUsesResources(wl, ctx.FrsNeedPreemption) {
 		return Never
 	}

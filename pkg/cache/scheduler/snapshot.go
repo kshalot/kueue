@@ -739,37 +739,46 @@ func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, cq *Cl
 // may justify deferred admission, never admission while the Pods remain bound.
 // The caller must restore before using the snapshot again. onlyDevices
 // is whether it released only such devices and no Pod.
-func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool) {
-	if !features.Enabled(features.TASResidualPodAccounting) || wl == nil || wl.Obj == nil {
+// When flavors are specified and neither DRAChecker nor ShallowSimulator is
+// active, residual Pods are only simulated if at least one selected Pod runs on
+// a node belonging to one of those flavors (in wl's ClusterQueue, if present,
+// or any ClusterQueue otherwise).
+func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info, flavors ...kueue.ResourceFlavorReference) (revert func(), found, onlyDevices bool) {
+	if !features.Enabled(features.TASResidualPodAccounting) || wl == nil || wl.Obj == nil || (len(s.residualTASPods) == 0 && s.DRAChecker == nil) {
 		return func() {}, false, false
 	}
-	owner := newTASReservationOwnerIndex(wl.Obj)
-	ref := workload.Key(wl.Obj)
-	sliceRef := workload.Reference("")
-	if name := wl.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
-		sliceRef = workload.NewReference(wl.Obj.Namespace, name)
-	}
-	selected := make(map[string]resources.Requests)
+	var selected map[string]resources.Requests
 	var podRefs []simulator.PodRef
-	for i := range s.residualTASPods {
-		pod := &s.residualTASPods[i]
-		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
-		if !pod.deleting && !pod.releasing && !owned {
-			continue
+	if len(s.residualTASPods) > 0 {
+		owner := newTASReservationOwnerIndex(wl.Obj)
+		ref := workload.Key(wl.Obj)
+		sliceRef := workload.Reference("")
+		if name := wl.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
+			sliceRef = workload.NewReference(wl.Obj.Namespace, name)
 		}
-		if selected[pod.node] == nil {
-			selected[pod.node] = resources.NewRequests()
+		for i := range s.residualTASPods {
+			pod := &s.residualTASPods[i]
+			owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
+			if !pod.deleting && !pod.releasing && !owned {
+				continue
+			}
+			if selected == nil {
+				selected = make(map[string]resources.Requests)
+			}
+			if selected[pod.node] == nil {
+				selected[pod.node] = resources.NewRequests()
+			}
+			selected[pod.node].Add(pod.usage)
+			selected[pod.node].Add(resources.OnePodRequest)
+			podRefs = append(podRefs, simulator.PodRef{Key: pod.podKey, UID: pod.podUID})
 		}
-		selected[pod.node].Add(pod.usage)
-		selected[pod.node].Add(resources.OnePodRequest)
-		podRefs = append(podRefs, simulator.PodRef{Key: pod.podKey, UID: pod.podUID})
 	}
 	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
 	if err != nil {
 		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
 		return func() {}, false, false
 	}
-	if len(selected) == 0 {
+	if len(selected) == 0 || (s.DRAChecker == nil && s.ShallowSimulator == nil && len(flavors) > 0 && !s.residualNodesOverlapFlavors(wl.ClusterQueue, flavors, selected)) {
 		return revertDevices, freedDevices, freedDevices
 	}
 
@@ -829,6 +838,37 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 			s.forgetSimulatedFeasibility()
 		}
 	}, true, false
+}
+
+func (s *Snapshot) residualNodesOverlapFlavors(cqName kueue.ClusterQueueReference, flavors []kueue.ResourceFlavorReference, selected map[string]resources.Requests) bool {
+	if cq := s.ClusterQueue(cqName); cq != nil {
+		for _, flv := range flavors {
+			tasSnapshot := cq.TASFlavors[flv]
+			if tasSnapshot == nil {
+				continue
+			}
+			for node := range selected {
+				if _, ok := tasSnapshot.nodeToDomain[node]; ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, cq := range s.ClusterQueues() {
+		for _, flv := range flavors {
+			tasSnapshot := cq.TASFlavors[flv]
+			if tasSnapshot == nil {
+				continue
+			}
+			for node := range selected {
+				if _, ok := tasSnapshot.nodeToDomain[node]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // releaseFreeingDevices gives back the devices whose claims are being deallocated, for

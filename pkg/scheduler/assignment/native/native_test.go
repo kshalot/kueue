@@ -18,6 +18,7 @@ package native
 
 import (
 	"context"
+	"iter"
 	"slices"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
@@ -536,5 +538,104 @@ func TestPlanWithResidualTASPod(t *testing.T) {
 				t.Fatalf("probe changed TAS free capacity: before %s, after %s", before, after)
 			}
 		})
+	}
+}
+
+type countingNodeEvaluator struct {
+	inner simulator.NodeFeasibilityEvaluator
+	calls int
+}
+
+func (c *countingNodeEvaluator) FindFeasibleNodes(
+	ctx context.Context,
+	candidates iter.Seq[simulator.Candidate],
+	requirements *simulator.PodRequirements,
+	exclusionStats *simulator.NodeExclusionStats,
+) ([]simulator.MatchedCandidate, error) {
+	c.calls++
+	return c.inner.FindFeasibleNodes(ctx, candidates, requirements, exclusionStats)
+}
+
+func TestPlanWithResidualTASPodSkipsRedundantPreemptionSearch(t *testing.T) {
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(tasTestFlavor).
+		NodeLabel("tas", "true").TopologyName("topology").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode(tasTestNode).
+		Label("tas", "true").Label(corev1.LabelHostname, tasTestNode).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourcePods: resource.MustParse("32"),
+		}).Ready().Obj())
+	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasTestFlavor).Resource(corev1.ResourceCPU, "4").Obj()).Obj()); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+	victim := utiltestingapi.MakeWorkload(victimName, "default").Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "3").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, tasTestFlavor, "3").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{tasTestNode}, 1).Obj()).Obj()).Obj()).Obj(), time.Now()).Obj()
+	if !cache.AddOrUpdateWorkload(ctx, log, victim) {
+		t.Fatal("adding victim workload")
+	}
+
+	// Add a deleting residual pod on the same node so deferForResidualTASPods is entered.
+	now := metav1.Now()
+	deletingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "deleting-pod",
+			UID:               types.UID("deleting-pod-uid"),
+			DeletionTimestamp: &now,
+			Annotations:       map[string]string{kueue.WorkloadAnnotation: "old-wl"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: tasTestNode,
+			Containers: []corev1.Container{{
+				Name:      "main",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
+			}},
+		},
+	}
+	cache.TASCache().UpdateTASPodUsage(deletingPod, log)
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	incomingObj := utiltestingapi.MakeWorkload("incoming", "default").UID("incoming-uid").Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "3").Obj()).Obj()
+	incoming := workload.NewInfo(log, incomingObj)
+	incoming.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
+	assigner := flavorassigner.New(incoming, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+	asgn := assigner.AssignFlavors(ctx, log, nil)
+	if got := asgn.RepresentativeMode(); got != flavorassigner.Preempt {
+		t.Fatalf("initial quota mode=%v, want Preempt", got)
+	}
+
+	counter := &countingNodeEvaluator{inner: snapshot.NativeNodeEvaluator}
+	plan := NewPlanner(incoming, snapshot, preemptor, assigner, counter).Plan(ctx, &asgn)
+	if got := plan.Assignment.RepresentativeMode(); got != flavorassigner.Preempt {
+		t.Fatalf("plan mode=%v, want Preempt", got)
+	}
+	if diff := cmp.Diff([]string{victimName}, targetNames(plan.PreemptionTargets)); diff != "" {
+		t.Fatalf("unexpected preemption targets (-want,+got):\n%s", diff)
+	}
+	// deferForResidualTASPods must skip both the dead Fit-only FindTopologyAssignments
+	// and non-evicted preemption candidates, leaving only a single FindFeasibleNodes call
+	// (cached and reused across the real preemption check and updateAssignmentForTAS).
+	if counter.calls != 1 {
+		t.Errorf("FindFeasibleNodes calls = %d, want 1", counter.calls)
 	}
 }

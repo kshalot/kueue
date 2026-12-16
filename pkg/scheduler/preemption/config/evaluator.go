@@ -72,6 +72,16 @@ type PreemptionEvaluator struct {
 	// name). If selection is blocked and the limit is not expected to elapse at
 	// any point, RetryAt is nil; otherwise retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// evictedOnly restricts candidate selection to workloads already marked as evicted.
+	evictedOnly bool
+}
+
+// SetEvictedOnly restricts candidate selection to workloads already marked as evicted.
+func (p *PreemptionEvaluator) SetEvictedOnly(evictedOnly bool) {
+	if p == nil {
+		return
+	}
+	p.evictedOnly = evictedOnly
 }
 
 // NewPreemptionEvaluator returns the PreemptionEvaluator of the given preemptor for the
@@ -396,6 +406,9 @@ func (p *PreemptionEvaluator) addMatchingCandidates(
 		}
 
 		for _, wlInfo := range targetCq.Workloads {
+			if p.evictedOnly && !workload.IsEvicted(wlInfo.Obj) {
+				continue
+			}
 			if !classical.WorkloadUsesResources(wlInfo, flavorsNeedPreemption) &&
 				!snapshot.UsesTASNodesOf(wlInfo, neededFlavors) {
 				continue

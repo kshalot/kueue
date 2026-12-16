@@ -144,7 +144,7 @@ type partialPlan struct {
 // newPartialPlan returns the plan for the strategy, nil if the PartialPreemption
 // feature gate is disabled. A nil plan finds no targets.
 func newPartialPlan(strategy PreemptionStrategy) *partialPlan {
-	if !features.Enabled(features.PartialPreemption) {
+	if !features.Enabled(features.PartialPreemption) || strategy.pCtx.evictedOnly {
 		return nil
 	}
 	return &partialPlan{strategy: strategy, byKey: make(map[workload.Reference]*victim)}

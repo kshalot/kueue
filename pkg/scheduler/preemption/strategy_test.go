@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -1066,6 +1067,90 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 			// the iteration is over.
 			if diff := cmp.Diff(fixture.pristine, fixture.snapshot, snapCmpOpts); diff != "" {
 				t.Errorf("Snapshot was modified beyond the yielded targets (-initial,+end):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPreemptionStrategyEvictedOnly(t *testing.T) {
+	now := time.Now()
+	flavors := []*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()}
+	makeCQ := func(name, cpu string) *utiltestingapi.ClusterQueueWrapper {
+		return utiltestingapi.MakeClusterQueue(name).
+			Cohort("cohort").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, cpu).Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			})
+	}
+	evictedWl := *utiltestingapi.MakeWorkload("evicted", "").
+		Request(corev1.ResourceCPU, "1").Priority(0).
+		SimpleReserveQuota("a", "default", now).
+		Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue}).Obj()
+	activeWl := *utiltestingapi.MakeWorkload("active", "").
+		Request(corev1.ResourceCPU, "1").Priority(0).
+		SimpleReserveQuota("a", "default", now).Obj()
+	incoming := utiltestingapi.MakeWorkload("incoming", "").
+		Request(corev1.ResourceCPU, "1").Priority(10).Obj()
+
+	cases := map[string]struct {
+		fairSharing  *config.FairSharing
+		featureGates map[featuregate.Feature]bool
+		admitted     []kueue.Workload
+		wantTargets  []wantTarget
+	}{
+		"classical uncached skips non-evicted candidates": {
+			featureGates: map[featuregate.Feature]bool{features.ClassicalPreemptionCandidateOrderCache: false},
+			admitted:     []kueue.Workload{evictedWl, activeWl},
+			wantTargets:  []wantTarget{{Workload: "/evicted", Reason: kueue.InClusterQueueReason, CQ: "a"}},
+		},
+		"classical cached skips non-evicted candidates": {
+			featureGates: map[featuregate.Feature]bool{features.ClassicalPreemptionCandidateOrderCache: true},
+			admitted:     []kueue.Workload{evictedWl, activeWl},
+			wantTargets:  []wantTarget{{Workload: "/evicted", Reason: kueue.InClusterQueueReason, CQ: "a"}},
+		},
+		"classical cached yields no targets when no workload is evicted": {
+			featureGates: map[featuregate.Feature]bool{features.ClassicalPreemptionCandidateOrderCache: true},
+			admitted:     []kueue.Workload{activeWl},
+		},
+		"fair sharing skips non-evicted candidates": {
+			fairSharing: &config.FairSharing{},
+			admitted:    []kueue.Workload{evictedWl, activeWl},
+			wantTargets: []wantTarget{{Workload: "/evicted", Reason: kueue.InClusterQueueReason, CQ: "a"}},
+		},
+		"fair sharing yields no strategies when no workload is evicted": {
+			fairSharing: &config.FairSharing{},
+			admitted:    []kueue.Workload{activeWl},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, log := utiltesting.ContextWithLog(t)
+			fixture := newStrategyFixture(ctx, t, log, strategyFixtureCfg{
+				flavors:       flavors,
+				clusterQueues: []*kueue.ClusterQueue{makeCQ("a", "2").Obj()},
+				admitted:      tc.admitted,
+				incoming:      incoming,
+				targetCQ:      "a",
+				fairSharing:   tc.fairSharing,
+				now:           now,
+			})
+			wlInfo := workload.NewInfo(log, incoming)
+			wlInfo.ClusterQueue = "a"
+			strategyIter := fixture.preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, fixture.snapshot, fixture.pCtx.assignment, WithEvictedOnly())
+			gotStrategies := consumeStrategies(strategyIter, strategiesConsumption{})
+			var gotTargets []wantTarget
+			for _, st := range gotStrategies {
+				gotTargets = append(gotTargets, st.Targets...)
+			}
+			if diff := cmp.Diff(tc.wantTargets, gotTargets, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected targets (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(fixture.pristine, fixture.snapshot, snapCmpOpts); diff != "" {
+				t.Errorf("Snapshot was modified (-initial,+end):\n%s", diff)
 			}
 		})
 	}

@@ -237,6 +237,8 @@ type preemptionCtx struct {
 	frsNeedPreemption        sets.Set[resources.FlavorResource]
 	configurableEvaluator    *configurable.PreemptionEvaluator
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
+	// evictedOnly restricts candidate selection to workloads already marked as evicted.
+	evictedOnly bool
 	// shrinkingPlan is the plan whose shrink pass is walking the candidates of
 	// a strategy right now, nil otherwise. A candidate that the strategy offers
 	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
@@ -246,6 +248,7 @@ type preemptionCtx struct {
 
 type strategyOptions struct {
 	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
+	evictedOnly              bool
 }
 
 // StrategyOption configures preemption strategy evaluation.
@@ -256,6 +259,15 @@ type StrategyOption func(*strategyOptions)
 func WithNodeFeasibilityEvaluator(evaluator simulator.NodeFeasibilityEvaluator) StrategyOption {
 	return func(o *strategyOptions) {
 		o.nodeFeasibilityEvaluator = evaluator
+	}
+}
+
+// WithEvictedOnly restricts candidate selection to workloads already marked as
+// evicted, avoiding searches over non-evicted workloads when the caller only
+// accepts already-evicted targets.
+func WithEvictedOnly() StrategyOption {
+	return func(o *strategyOptions) {
+		o.evictedOnly = true
 	}
 }
 
@@ -328,8 +340,10 @@ func (p *Preemptor) getPreemptionStrategyIterator(ctx context.Context, preemptio
 			}
 		}
 		// Early exit means a strategy was accepted, so nothing needs a retry.
-		p.retryAt = cmputil.EarliestTime(p.retryAt, preemptionCtx.configurableEvaluator.RetryAt())
-		p.blockingLimit = p.blockingLimit.Earlier(preemptionCtx.configurableEvaluator.BlockingLimit())
+		if !preemptionCtx.evictedOnly {
+			p.retryAt = cmputil.EarliestTime(p.retryAt, preemptionCtx.configurableEvaluator.RetryAt())
+			p.blockingLimit = p.blockingLimit.Earlier(preemptionCtx.configurableEvaluator.BlockingLimit())
+		}
 	}
 }
 
@@ -361,6 +375,9 @@ func (p *Preemptor) buildContext(
 
 	requestedQuota := assignment.TotalRequestsFor(log, &wl)
 
+	configurableEvaluator := p.newConfigurableEvaluator(ctx, log, cq, &wl)
+	configurableEvaluator.SetEvictedOnly(options.evictedOnly)
+
 	return &preemptionCtx{
 		log:               log,
 		clock:             p.clock,
@@ -377,8 +394,9 @@ func (p *Preemptor) buildContext(
 			TAS: wl.TASUsage(),
 		},
 		requestedQuota:           requestedQuota,
-		configurableEvaluator:    p.newConfigurableEvaluator(ctx, log, cq, &wl),
+		configurableEvaluator:    configurableEvaluator,
 		nodeFeasibilityEvaluator: options.nodeFeasibilityEvaluator,
+		evictedOnly:              options.evictedOnly,
 	}
 }
 
@@ -819,9 +837,13 @@ func findCandidatesForPolicy(
 	preemptionPolicy kueue.PreemptionPolicy,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	workloadOrdering workload.Ordering,
+	evictedOnly bool,
 ) []*workload.Info {
 	var candidates []*workload.Info
 	for _, candidateWl := range workloadsToFilter {
+		if evictedOnly && !workload.IsEvicted(candidateWl.Obj) {
+			continue
+		}
 		if !policy.SatisfiesPreemptionPolicy(
 			log,
 			wl,
@@ -842,11 +864,11 @@ func findCandidatesForPolicy(
 // findCandidates obtains candidates for preemption within the ClusterQueue and
 // cohort that respect the preemption policy and are using a resource that the
 // preempting workload needs.
-func (p *Preemptor) findCandidates(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, frsNeedPreemption sets.Set[resources.FlavorResource]) []*workload.Info {
+func (p *Preemptor) findCandidates(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, frsNeedPreemption sets.Set[resources.FlavorResource], evictedOnly bool) []*workload.Info {
 	var candidates []*workload.Info
 
 	if cq.Preemption.WithinClusterQueue != kueue.PreemptionPolicyNever {
-		newCandidates := findCandidatesForPolicy(log, wl, cq.Workloads, cq.Preemption.WithinClusterQueue, frsNeedPreemption, p.workloadOrdering)
+		newCandidates := findCandidatesForPolicy(log, wl, cq.Workloads, cq.Preemption.WithinClusterQueue, frsNeedPreemption, p.workloadOrdering, evictedOnly)
 		candidates = append(candidates, newCandidates...)
 	}
 
@@ -856,7 +878,7 @@ func (p *Preemptor) findCandidates(log logr.Logger, wl *kueue.Workload, cq *schd
 				// Can't reclaim quota from itself or ClusterQueues that are not borrowing.
 				continue
 			}
-			newCandidates := findCandidatesForPolicy(log, wl, cohortCQ.Workloads, cq.Preemption.ReclaimWithinCohort, frsNeedPreemption, p.workloadOrdering)
+			newCandidates := findCandidatesForPolicy(log, wl, cohortCQ.Workloads, cq.Preemption.ReclaimWithinCohort, frsNeedPreemption, p.workloadOrdering, evictedOnly)
 			candidates = append(candidates, newCandidates...)
 		}
 	}

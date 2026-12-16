@@ -22,6 +22,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -99,21 +100,34 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 			return false
 		}
 	}
-	restoreResidual, found, onlyDevices := p.snapshot.SimulateResidualTASPodRelease(ctx, log, p.wl)
+	flavors := make([]kueue.ResourceFlavorReference, 0, len(tasRequests))
+	for flv := range tasRequests {
+		flavors = append(flavors, flv)
+	}
+	restoreResidual, found, onlyDevices := p.snapshot.SimulateResidualTASPodRelease(ctx, log, p.wl, flavors...)
 	defer restoreResidual()
 	if !found {
 		return false
 	}
-	result := asgn.FindTopologyAssignments(
-		ctx,
-		cq,
-		tasRequests,
-		p.topologyOpts(schdcache.WithWorkloadInfo(p.wl))...,
-	)
+	var result schdcache.TASAssignmentsResult
+	if quotaMode == flavorassigner.Fit {
+		result = asgn.FindTopologyAssignments(
+			ctx,
+			cq,
+			tasRequests,
+			p.topologyOpts(schdcache.WithWorkloadInfo(p.wl))...,
+		)
+	}
 	if quotaMode != flavorassigner.Fit || result.Failure() != nil {
 		// Victims can release quota at different times. Probe with the normal
-		// policy selector, but only wait if no additional eviction is needed.
-		strategies := p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *asgn, preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator))
+		// policy selector restricted to already-evicted victims so we only wait
+		// when no additional eviction is needed and skip searching non-evicted
+		// candidates that would be discarded anyway.
+		strategies := p.preemptor.GetPreemptionStrategyIterator(
+			ctx, *p.wl, p.snapshot, *asgn,
+			preemption.WithNodeFeasibilityEvaluator(p.nodeFeasibilityEvaluator),
+			preemption.WithEvictedOnly(),
+		)
 		targets := p.preemptor.GetTargetsWithStrategy(ctx, strategies)
 		if len(targets) == 0 {
 			return false

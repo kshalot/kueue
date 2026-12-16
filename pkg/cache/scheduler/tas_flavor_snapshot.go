@@ -456,7 +456,8 @@ func (s *TASFlavorSnapshot) addNonTASUsage(domainID utiltas.TopologyDomainID, us
 
 // adjustNonTASUsage is used only by a temporary scheduling probe, after the
 // initial snapshot has been built. Cached capacities must be invalidated on
-// both the release and its restoration.
+// both the release and its restoration. Matching-leaves invalidation is left to
+// the caller when simulator or DRA state actually changes.
 func (s *TASFlavorSnapshot) adjustNonTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, release bool) {
 	leafCapacity := s.leafCapacityOf(s.leaves[domainID])
 	if release {
@@ -465,8 +466,7 @@ func (s *TASFlavorSnapshot) adjustNonTASUsage(domainID utiltas.TopologyDomainID,
 		leafCapacity.freeCapacity.Sub(usage)
 	}
 	leafCapacity.cachedRemainingCapacity = resources.LazyRequests{}
-	s.domainFreeCapacities = make(map[utiltas.TopologyDomainID]resources.Requests)
-	s.forgetMatchingLeaves()
+	clear(s.domainFreeCapacities)
 }
 
 func (s *TASFlavorSnapshot) updateTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp, count int32) {
