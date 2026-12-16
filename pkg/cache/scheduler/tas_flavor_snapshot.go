@@ -233,7 +233,8 @@ type leafCapacity struct {
 	// freeCapacity represents the total node capacity minus the non-TAS usage,
 	// coming from Pods which are not managed by workloads admitted by TAS
 	// (typically static Pods, DaemonSets, or Deployments).
-	freeCapacity resources.Requests
+	// Held lazily so leaves without non-TAS usage share the immutable topologyTree capacity.
+	freeCapacity resources.LazyRequests
 
 	// tasUsage represents the usage associated with TAS workloads.
 	tasUsage resources.Requests
@@ -430,7 +431,7 @@ func newTASFlavorSnapshot(
 		resourceFormatter:    options.resourceFormatter,
 	}
 	for _, leaf := range tree.leaves {
-		snapshot.leafCapacities[leaf.leafIdx].freeCapacity = leaf.capacity.Clone()
+		snapshot.leafCapacities[leaf.leafIdx].freeCapacity = resources.NewLazyRequests(leaf.capacity)
 		snapshot.leafCandidates[leaf.leafIdx] = leafCandidate{leaf: leaf, s: snapshot}
 	}
 	return snapshot
@@ -470,19 +471,13 @@ func (s *TASFlavorSnapshot) adjustNonTASUsage(domainID utiltas.TopologyDomainID,
 }
 
 func (s *TASFlavorSnapshot) updateTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp, count int32) {
-	u := usage.Clone()
-	u.Add(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourcePods: int64(count)}))
-	if op == add {
-		s.addTASUsage(domainID, u)
-	} else {
-		s.removeTASUsage(domainID, u)
-	}
+	s.applyTASUsage(domainID, usage, op, count)
 }
 
 func (s *TASFlavorSnapshot) getRemainingCapacity(leaf *leafDomain) resources.Requests {
 	leafCapacity := s.leafCapacityOf(leaf)
 	if leafCapacity.cachedRemainingCapacity.IsEmpty() {
-		leafCapacity.cachedRemainingCapacity = resources.NewLazyRequests(leafCapacity.freeCapacity)
+		leafCapacity.cachedRemainingCapacity = resources.NewLazyRequests(leafCapacity.freeCapacity.Get())
 		leafCapacity.cachedRemainingCapacity.Sub(leafCapacity.tasUsage)
 	}
 	return leafCapacity.cachedRemainingCapacity.Get()
@@ -571,7 +566,7 @@ func (s *TASFlavorSnapshot) domainFreeCapacityOf(dom *domain) resources.Requests
 	}
 	free := resources.NewRequests()
 	for leaf := range s.leavesOf(dom) {
-		free.Add(s.leafCapacityOf(leaf).freeCapacity)
+		free.Add(s.leafCapacityOf(leaf).freeCapacity.Get())
 	}
 	s.domainFreeCapacities[dom.id] = free
 	return free
@@ -606,16 +601,12 @@ func (s *TASFlavorSnapshot) updateTASUsageForHeldDomains(usage workload.TASFlavo
 }
 
 func (s *TASFlavorSnapshot) addTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests) {
-	s.applyTASUsage(domainID, usage, add)
-}
-
-func (s *TASFlavorSnapshot) removeTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests) {
-	s.applyTASUsage(domainID, usage, subtract)
+	s.applyTASUsage(domainID, usage, add, 0)
 }
 
 // applyTASUsage records usage against the domain the TopologyAssignment names,
 // as resolved by usageDomain.
-func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp) {
+func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp, podCount int32) {
 	dom := s.usageDomain(domainID)
 	if dom == nil {
 		// this can happen if there is an admitted workload for which the
@@ -625,24 +616,30 @@ func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usa
 		return
 	}
 	if s.virtualHostname {
-		s.domainTASUsage[dom.id] = updateUsage(s.domainTASUsage[dom.id], usage, op)
+		s.domainTASUsage[dom.id] = updateUsage(s.domainTASUsage[dom.id], usage, op, podCount)
 		return
 	}
 	leafCapacity := s.leafCapacityOf(s.leaves[dom.id])
-	leafCapacity.tasUsage = updateUsage(leafCapacity.tasUsage, usage, op)
+	leafCapacity.tasUsage = updateUsage(leafCapacity.tasUsage, usage, op, podCount)
 	leafCapacity.cachedRemainingCapacity = resources.LazyRequests{}
 }
 
 // updateUsage applies op to tracked and returns it, allocating on first use.
 // The result must be stored back, as tracked may have been nil.
-func updateUsage(tracked, usage resources.Requests, op usageOp) resources.Requests {
+func updateUsage(tracked, usage resources.Requests, op usageOp, podCount int32) resources.Requests {
 	if tracked == nil {
 		tracked = resources.NewRequests()
 	}
 	if op == add {
 		tracked.Add(usage)
+		if podCount != 0 {
+			tracked.Set(corev1.ResourcePods, tracked.ResourceValue(corev1.ResourcePods).Add(resources.NewAmount(int64(podCount))))
+		}
 	} else {
 		tracked.Sub(usage)
+		if podCount != 0 {
+			tracked.Set(corev1.ResourcePods, tracked.ResourceValue(corev1.ResourcePods).Sub(resources.NewAmount(int64(podCount))))
+		}
 	}
 	return tracked
 }
@@ -671,7 +668,7 @@ func (s *TASFlavorSnapshot) SerializeFreeCapacityPerDomain() (string, error) {
 	for domainID, leaf := range s.leaves {
 		leafCapacity := s.leafCapacityOf(leaf)
 		details[domainID] = domainCapacityDetails{
-			FreeCapacity: s.resourceDetails(leafCapacity.freeCapacity),
+			FreeCapacity: s.resourceDetails(leafCapacity.freeCapacity.Get()),
 			TasUsage:     s.resourceDetails(leafCapacity.tasUsage),
 		}
 	}
@@ -744,7 +741,7 @@ func (s *TASFlavorSnapshot) Fits(flavorUsage workload.TASFlavorUsage) bool {
 		if fitCount < domainUsage.Count {
 			return false
 		}
-		assumed[dom.id] = updateUsage(assumed[dom.id], perPod.ScaledUp(int64(domainUsage.Count)), add)
+		assumed[dom.id] = updateUsage(assumed[dom.id], perPod.ScaledUp(int64(domainUsage.Count)), add, 0)
 	}
 	return true
 }
@@ -3436,11 +3433,11 @@ func (s *TASFlavorSnapshot) remainingCapacityForLeaf(leaf *leafDomain, simulateE
 	leafCapacity := s.leafCapacityOf(leaf)
 	if cachingRemainingResourcesEnabled {
 		if simulateEmpty {
-			return resources.NewLazyRequests(leafCapacity.freeCapacity)
+			return resources.NewLazyRequests(leafCapacity.freeCapacity.Get())
 		}
 		return resources.NewLazyRequests(s.getRemainingCapacity(leaf))
 	}
-	remainingCapacity := resources.NewLazyRequests(leafCapacity.freeCapacity)
+	remainingCapacity := resources.NewLazyRequests(leafCapacity.freeCapacity.Get())
 	if !simulateEmpty {
 		remainingCapacity.Sub(leafCapacity.tasUsage)
 	}

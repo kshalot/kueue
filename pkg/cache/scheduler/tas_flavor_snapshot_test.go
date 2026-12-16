@@ -125,21 +125,21 @@ func TestFreeCapacityPerDomain(t *testing.T) {
 			snapshot: func() *TASFlavorSnapshot {
 				return newFreeCapacityTestSnapshot(map[tas.TopologyDomainID]leafCapacity{
 					"domain2": {
-						freeCapacity: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+						freeCapacity: resources.NewLazyRequests(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 							corev1.ResourceCPU:    1000,
 							corev1.ResourceMemory: 2 * 1024 * 1024 * 1024, // 2 GiB
-						}),
+						})),
 						tasUsage: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 							corev1.ResourceMemory: 1 * 1024 * 1024 * 1024, // 1 GiB
 							corev1.ResourceCPU:    500,
 						}),
 					},
 					"domain1": {
-						freeCapacity: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+						freeCapacity: resources.NewLazyRequests(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 							corev1.ResourceMemory: 4 * 1024 * 1024 * 1024, // 4 GiB
 							corev1.ResourceCPU:    2000,
 							"nvidia.com/gpu":      1,
-						}),
+						})),
 						tasUsage: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 							corev1.ResourceCPU:    500,
 							"nvidia.com/gpu":      1,
@@ -154,9 +154,9 @@ func TestFreeCapacityPerDomain(t *testing.T) {
 			snapshot: func() *TASFlavorSnapshot {
 				return newFreeCapacityTestSnapshot(map[tas.TopologyDomainID]leafCapacity{
 					"domain1": {
-						freeCapacity: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+						freeCapacity: resources.NewLazyRequests(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 							corev1.ResourceCPU: 1000,
-						}),
+						})),
 						// tasUsage is left nil, as there is no TAS workload
 						// admitted in the domain.
 					},

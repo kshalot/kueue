@@ -282,21 +282,47 @@ func (sr *SliceRequests) Sub(other Requests) {
 type mergeFunc func(valA, valB Amount) Amount
 
 // mergeWithInPlace performs a linear O(N+M) in-place merge of other into *sr.
+// fn must satisfy fn(a, Amount{}) == a (which holds for Add and Sub) so
+// unmatched entries in *sr can be left untouched during the zero-allocation
+// fast path.
 func (sr *SliceRequests) mergeWithInPlace(other SliceRequests, fn mergeFunc) {
 	if sr == nil {
 		return
 	}
 	n, m := len(*sr), len(other)
-	if n == 0 && m == 0 {
+	if m == 0 {
 		return
 	}
 
+	// Fast path: update matching keys in place without allocating.
+	// When every key in other already exists in *sr (e.g. subtracting pod usage
+	// from node capacity), no shift or reallocation is needed regardless of cap(*sr).
+	// If a key in other is missing from *sr, other[:j] has already been applied
+	// and we fall through to merge only the remaining suffix other[j:].
+	s := *sr
+	i, j := 0, 0
+	for i < n && j < m {
+		c := s[i].cmp(other[j])
+		switch {
+		case c == 0:
+			s[i].value = fn(s[i].value, other[j].value)
+			i++
+			j++
+		case c < 0:
+			i++
+		default:
+			goto mergeMissing
+		}
+	}
+	if j == m {
+		return
+	}
+
+mergeMissing:
+	other = other[j:]
+	m = len(other)
 	totalLen := n + m
 	if cap(*sr) >= totalLen {
-		// Capture the input slice header by value into s before right-shifting.
-		// This preserves the input read view and allows reslicing s to offset m independently
-		// while keeping the destination (*sr)[:0] anchored at offset 0.
-		s := *sr
 		if n > 0 && m > 0 && &s[0] != &other[0] {
 			// Why we shift 's' to the right by m slots:
 			// mergeInto writes results into (*sr)[:0] starting at index 0. If 'other' has elements

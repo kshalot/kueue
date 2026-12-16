@@ -180,6 +180,57 @@ func TestSliceRequests_MergeWithInPlace(t *testing.T) {
 			t.Errorf("mismatch on empty operand merge (-want +got):\n%s", diff)
 		}
 	})
+
+	t.Run("subset keys with exact capacity avoids allocation", func(t *testing.T) {
+		base := NewSliceRequests(MapRequests{
+			corev1.ResourceCPU:              NewAmount(8000),
+			corev1.ResourceMemory:           NewAmount(16384),
+			corev1.ResourceEphemeralStorage: NewAmount(100000),
+			corev1.ResourcePods:             NewAmount(110),
+		})
+		usage := NewSliceRequests(MapRequests{
+			corev1.ResourceCPU:    NewAmount(1000),
+			corev1.ResourceMemory: NewAmount(2048),
+			corev1.ResourcePods:   NewAmount(1),
+		})
+		sr := base.Clone().(*SliceRequests)
+		if cap(*sr) != len(*sr) {
+			t.Fatalf("expected Clone to produce exact capacity, got len=%d cap=%d", len(*sr), cap(*sr))
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			sr.Sub(usage)
+			sr.Add(usage)
+		})
+		if allocs != 0 {
+			t.Errorf("expected 0 allocations for subset Sub/Add with exact capacity, got %v", allocs)
+		}
+		if diff := cmp.Diff(base.ToMap(), sr.ToMap()); diff != "" {
+			t.Errorf("unexpected values after Sub/Add round-trip (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("partial overlap with missing keys and exact capacity", func(t *testing.T) {
+		sr := NewSliceRequests(MapRequests{
+			corev1.ResourceCPU:    NewAmount(8000),
+			corev1.ResourceMemory: NewAmount(16384),
+		}).Clone().(*SliceRequests)
+		other := NewSliceRequests(MapRequests{
+			corev1.ResourceCPU:              NewAmount(1000),
+			corev1.ResourceEphemeralStorage: NewAmount(500),
+			"nvidia.com/gpu":                NewAmount(2),
+			corev1.ResourceMemory:           NewAmount(2048),
+		})
+		sr.Sub(other)
+		want := MapRequests{
+			corev1.ResourceCPU:              NewAmount(7000),
+			corev1.ResourceMemory:           NewAmount(14336),
+			corev1.ResourceEphemeralStorage: NewAmount(-500),
+			"nvidia.com/gpu":                NewAmount(-2),
+		}
+		if diff := cmp.Diff(want, MapRequests(sr.ToMap())); diff != "" {
+			t.Errorf("mismatch on partial overlap Sub (-want +got):\n%s", diff)
+		}
+	})
 }
 
 func TestSliceRequests_ResourceList(t *testing.T) {

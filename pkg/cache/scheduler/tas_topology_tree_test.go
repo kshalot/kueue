@@ -186,8 +186,8 @@ func dumpSnapshotTree(t *testing.T, s *TASFlavorSnapshot) map[domainKey]snapshot
 			if leaf, found := s.leaves[id]; found && &leaf.domain == dom {
 				d.Leaf = true
 				leafCapacity := s.leafCapacityOf(leaf)
-				if leafCapacity.freeCapacity != nil {
-					d.FreeCapacity = leafCapacity.freeCapacity.Clone()
+				if freeCap := leafCapacity.freeCapacity.Get(); freeCap != nil {
+					d.FreeCapacity = freeCap.Clone()
 				}
 				if leafCapacity.tasUsage != nil {
 					d.TASUsage = leafCapacity.tasUsage.Clone()
@@ -457,7 +457,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			},
 			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
 				n1Capacity := snapshot.leafCapacityOf(snapshot.leaves[utiltas.TopologyDomainID("n1")])
-				if gotCapacity := n1Capacity.freeCapacity.ResourceValue(corev1.ResourceCPU); gotCapacity.CmpInt64(8000) != 0 {
+				if gotCapacity := n1Capacity.freeCapacity.Get().ResourceValue(corev1.ResourceCPU); gotCapacity.CmpInt64(8000) != 0 {
 					t.Errorf("snapshot has cpu capacity %s, want 8000", gotCapacity)
 				}
 			},
